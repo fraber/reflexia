@@ -207,9 +207,15 @@ class ProjopOpenAIChannel(BaseChannel):
         """Resolve the waiting HTTP request with the final assistant reply.
 
         Intermediate runtime messages (progress hints, tool hints, reasoning /
-        stream deltas) are flagged with ``_``-prefixed metadata keys by the
-        agent loop and are ignored here — only plain messages resolve futures.
+        stream deltas) are ignored here — only plain messages resolve futures.
+        Two flagging mechanisms are supported:
+        - nanobot >= 0.2.2: an explicit ``event`` field (ProgressEvent,
+          RetryWaitEvent, StreamDeltaEvent, ...). See nanobot/bus/outbound_events.py.
+        - nanobot <= 0.2.1: ``_``-prefixed metadata keys (_progress, _stream_delta, ...).
         """
+        if getattr(msg, "event", None) is not None:
+            # nanobot >= 0.2.2 intermediate runtime event — never a final reply.
+            return
         meta = msg.metadata or {}
         if any(str(k).startswith("_") and v for k, v in meta.items()):
             return
