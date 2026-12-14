@@ -7,10 +7,19 @@
 # The base image (upstream nanobot, tag-pinned) provides: Python runtime, uv,
 # system dependencies, prebuilt WebUI (nanobot/web/dist), entrypoint.sh,
 # non-root user nanobot.
-# This image installs the fork source into system Python. Agenoia changes are
-# normal source files in the fork (config/schema.py, agent/loop.py,
-# agent/memory.py, webui/settings_routes.py, agent/tools/agenoia.py) — there is
-# no patch-overlay machinery and no site-packages-patches tree anymore.
+#
+# Install mode: the fork is installed EDITABLE from the fixed path
+# /opt/agenoia (the source copy is kept in the image). This makes dev
+# instances possible: createserver52-docker.sh --dev bind-mounts a fork
+# checkout over /opt/agenoia, so a plain `docker restart` picks up code
+# changes, while production instances (no mount) use the image-baked copy at
+# the same path. Editable installs record the absolute path — /opt/agenoia
+# must NEVER move.
+#
+# Agenoia changes are normal source files in the fork (config/schema.py,
+# agent/loop.py, agent/memory.py, webui/settings_routes.py,
+# agent/tools/agenoia.py) — there is no patch-overlay machinery and no
+# site-packages-patches tree anymore.
 # External channel plugins (nanobot-po-channel) are vendored under plugins/
 # and baked into the image — nanobot loads channels via importlib entry
 # points, so a plugin that only lives in the workspace volume is ignored.
@@ -18,7 +27,12 @@
 # WebUI: the fork source ships no prebuilt nanobot/web/dist (it is normally
 # built by a hatch hook requiring node). Since Agenoia makes no WebUI changes,
 # we reuse the base image's prebuilt dist (stashed before install, because the
-# install of the fork replaces the old nanobot package files).
+# install of the fork replaces the old nanobot package files). With the
+# editable install the nanobot package resolves to /opt/agenoia/nanobot, so
+# the dist is restored there (NOT into site-packages). Note for --dev
+# instances: the bind-mounted fork shadows /opt/agenoia, so WebUI static
+# files are only available if the mounted checkout contains nanobot/web/dist;
+# agent/channel functionality is unaffected.
 #
 # Secrets (config.json, .pgpass) are NEVER baked in — mounted as volumes.
 
@@ -32,8 +46,8 @@ USER root
 RUN apt-get update && apt-get install -y --no-install-recommends curl \
     && rm -rf /var/lib/apt/lists/*
 
-# --- 1. Install the fork into system Python ---------------------------------
-COPY . /tmp/agenoia-src/
+# --- 1. Install the fork into system Python (editable, fixed path /opt/agenoia)
+COPY . /opt/agenoia/
 
 RUN set -e; \
     SP="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
@@ -42,31 +56,36 @@ RUN set -e; \
     test -f "$SP/nanobot/web/dist/index.html" \
         || { echo "BUILD FAILED: base image has no prebuilt WebUI dist" >&2; exit 1; }; \
     cp -a "$SP/nanobot/web/dist" /tmp/webui-dist; \
-    NANOBOT_SKIP_WEBUI_BUILD=1 uv pip install --system --no-cache ".[whatsapp,api]"; \
-    # Bake external channel plugins (entry-point group nanobot.channels).
+    # Editable install from the fixed in-image path. The copy is kept in the
+    # image, so production instances (no bind mount) run from /opt/agenoia
+    # exactly like dev instances (bind-mounted checkout over /opt/agenoia).
+    NANOBOT_SKIP_WEBUI_BUILD=1 uv pip install --system --no-cache -e /opt/agenoia; \
+    # Bake external channel plugins (entry-point group nanobot.channels),
+    # editable too, so a --dev mount picks up plugin changes as well.
     # --no-deps: the plugin's only dependency (nanobot-ai>=0.2.1) is exactly
     # the fork installed in the previous line; avoid any index resolution.
     # The "api" extra pulls aiohttp, which po_openai_channel imports at
     # module level (aiohttp is in no nanobot core dep and no channel extra).
-    uv pip install --system --no-cache --no-deps /tmp/agenoia-src/plugins/nanobot-po-channel; \
-    SP2="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')"; \
+    uv pip install --system --no-cache --no-deps -e /opt/agenoia/plugins/nanobot-po-channel; \
     # Reuse the base image's prebuilt WebUI (fork makes no WebUI changes).
-    mkdir -p "$SP2/nanobot/web"; \
-    rm -rf "$SP2/nanobot/web/dist"; \
-    cp -a /tmp/webui-dist "$SP2/nanobot/web/dist"; \
-    # Verify: fork actually installed, Agenoia customizations present, WebUI intact.
+    # With the editable install the package lives at /opt/agenoia/nanobot.
+    mkdir -p /opt/agenoia/nanobot/web; \
+    rm -rf /opt/agenoia/nanobot/web/dist; \
+    cp -a /tmp/webui-dist /opt/agenoia/nanobot/web/dist; \
+    # Verify: fork actually installed (editable), Agenoia customizations
+    # present, WebUI intact.
     python3 -c "import nanobot, nanobot.config.schema, nanobot.webui.settings_routes, nanobot.agent.memory, nanobot.agent.loop" \
         || { echo "BUILD FAILED: installed modules do not import" >&2; exit 1; }; \
-    test -f "$SP2/nanobot/agent/tools/agenoia.py" \
+    test -f /opt/agenoia/nanobot/agent/tools/agenoia.py \
         || { echo "BUILD FAILED: agenoia tool missing after install" >&2; exit 1; }; \
-    test -f "$SP2/nanobot/web/dist/index.html" \
+    test -f /opt/agenoia/nanobot/web/dist/index.html \
         || { echo "BUILD FAILED: WebUI dist missing after install" >&2; exit 1; }; \
     python3 -c "from importlib.metadata import entry_points; \
 eps = [e for e in entry_points(group='nanobot.channels') if e.name == 'projop-openai']; \
 assert eps, 'projop-openai entry point missing'; eps[0].load()" \
         || { echo "BUILD FAILED: nanobot-po-channel entry point not loadable" >&2; exit 1; }; \
-    echo "verify OK: fork installed with agenoia customizations + po-channel plugin"; \
-    rm -rf /tmp/agenoia-src /tmp/webui-dist
+    echo "verify OK: fork installed editable at /opt/agenoia with agenoia customizations + po-channel plugin"; \
+    rm -rf /tmp/webui-dist
 
 # --- 2. Workspace customizations --------------------------------------------
 # Per-instance state (config.json, .pgpass, memory/, sessions) stays on the
