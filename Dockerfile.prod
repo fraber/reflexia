@@ -63,11 +63,9 @@ RUN set -e; \
     NANOBOT_SKIP_WEBUI_BUILD=1 uv pip install --system --no-cache -e /opt/agenoia; \
     # Bake external channel plugins (entry-point group nanobot.channels),
     # editable too, so a --dev mount picks up plugin changes as well.
-    # --no-deps: the plugin's only dependency (nanobot-ai>=0.2.1) is exactly
-    # the fork installed in the previous line; avoid any index resolution.
-    # The "api" extra pulls aiohttp, which po_openai_channel imports at
-    # module level (aiohttp is in no nanobot core dep and no channel extra).
-    uv pip install --system --no-cache --no-deps -e /opt/agenoia/plugins/nanobot-po-channel; \
+    # Plugin declares its real deps (nanobot-ai + aiohttp, imported at module
+    # level); no --no-deps, so uv resolves aiohttp from the index.
+    uv pip install --system --no-cache -e /opt/agenoia/plugins/nanobot-po-channel; \
     # Reuse the base image's prebuilt WebUI (fork makes no WebUI changes).
     # With the editable install the package lives at /opt/agenoia/nanobot.
     mkdir -p /opt/agenoia/nanobot/web; \
