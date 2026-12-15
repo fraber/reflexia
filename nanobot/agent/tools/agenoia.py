@@ -1,7 +1,7 @@
 """Agenoia Memory writer tool for Dream runs.
 
-Shells out to the standalone Agenoia writer (``/home/nanobot/bench/agenoia_writer.py``)
-in ``--source history --incremental`` mode, admitting new ``memory/history.jsonl``
+Runs the vendored Agenoia writer (``nanobot.agent.tools.agenoia_writer``,
+part of this fork) in ``--source history --incremental`` mode, admitting new ``memory/history.jsonl``
 entries as ``ag_memory_items`` + evidence rows on the po52dev ]po[ database.
 
 The writer keeps its own cursor (``memory/.agenoia-state.json``) independent of
@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sys
 import logging
 import os
 from pathlib import Path
@@ -25,10 +26,13 @@ from nanobot.agent.tools.base import Tool
 
 logger = logging.getLogger(__name__)
 
-_DEFAULT_SCRIPT = "/home/nanobot/bench/agenoia_writer.py"
 _DEFAULT_MODEL = "z-ai/glm-5.3-flash"
 _OPENROUTER_BASE = "https://openrouter.ai/api/v1"
-_CONFIG_PATH = os.environ.get("NANOBOT_CONFIG_PATH", "/home/nanobot/.nanobot/config.json")
+# Portability rule: no instance names, no fixed paths. The writer runs as a
+# module of this fork (python3 -m), so no external script path is needed.
+_WRITER_MODULE = "nanobot.agent.tools.agenoia_writer"
+_CONFIG_PATH = os.environ.get("NANOBOT_CONFIG_PATH",
+                              str(Path.home() / ".nanobot" / "config.json"))
 _OUTPUT_TAIL_CHARS = 4_000  # keep the tail of writer output (summary lines live at the end)
 
 
@@ -83,13 +87,11 @@ class AgenoiaWriteTool(Tool):
 
     def __init__(
         self,
-        script_path: str = _DEFAULT_SCRIPT,
         workspace: Path | None = None,
         model: str | None = None,
         max_statements: int = 0,
         timeout: int = 900,
     ):
-        self.script_path = script_path
         self.workspace = workspace
         self.model = model or os.environ.get("AGENOIA_MODEL", _DEFAULT_MODEL)
         self.max_statements = max_statements  # 0 = unlimited admission budget
@@ -100,8 +102,8 @@ class AgenoiaWriteTool(Tool):
         if history is None or not history.exists():
             raise FileNotFoundError(f"history.jsonl not found: {history}")
         cmd = [
-            "python3",
-            self.script_path,
+            sys.executable or "python3",
+            "-m", _WRITER_MODULE,
             "--source", "history",
             str(history),
             "--workspace", str(self.workspace),
