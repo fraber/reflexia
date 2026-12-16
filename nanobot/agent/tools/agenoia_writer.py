@@ -342,7 +342,13 @@ class SqlStore:
             "select ag_memory_item__new(null,'ag_memory_item',now(),null,null,null,"
             f"{memory_id},{q(title)},{type_id},{status_id},{q(md)})")
 
-    def update_item(self, item_id, item_data=None, valid_from=None, item_status_id=None):
+    def item_md(self, item_id):
+        out = run_sql(f"select coalesce(item_md,'') from ag_memory_items "
+                      f"where item_id = {item_id}")
+        return out or None
+
+    def update_item(self, item_id, item_data=None, valid_from=None,
+                    item_status_id=None, item_md=None):
         sets = []
         if item_data is not None:
             sets.append(f"item_data = {qjson(item_data)}")
@@ -350,6 +356,8 @@ class SqlStore:
             sets.append(f"valid_from = coalesce({qts(valid_from)}, now())")
         if item_status_id is not None:
             sets.append(f"item_status_id = {item_status_id}")
+        if item_md is not None:
+            sets.append(f"item_md = {q(item_md)}")
         if sets:
             run_sql(f"update ag_memory_items set {', '.join(sets)} where item_id = {item_id}")
 
@@ -377,6 +385,8 @@ class SqlStore:
             sets.append(f"stated_at = {qts(ex['stated_at'])}")
         if ex.get("quote"):
             sets.append(f"quote_text = {q(ex['quote'][:1000])}")
+        if ex.get("raw"):
+            sets.append(f"evidence_raw_text = {q(ex['raw'])}")
         if ex.get("locator"):
             sets.append(f"locator = {q(ex['locator'])}")
         if ex.get("contribution"):
@@ -609,7 +619,8 @@ class RestStore:
         self._cache_add(iid, memory_id, title, type_id, status_id, md)
         return iid
 
-    def update_item(self, item_id, item_data=None, valid_from=None, item_status_id=None):
+    def update_item(self, item_id, item_data=None, valid_from=None,
+                    item_status_id=None, item_md=None):
         payload = {}
         if item_data is not None:
             # The deployed REST layer cannot serialize nested JSON objects
@@ -622,6 +633,8 @@ class RestStore:
             payload["valid_from"] = s or datetime.now(timezone.utc).isoformat()
         if item_status_id is not None:
             payload["item_status_id"] = item_status_id
+        if item_md is not None:
+            payload["item_md"] = item_md
         if payload:
             self._req("PUT", "ag_memory_item", oid=item_id, payload=payload)
 
@@ -659,6 +672,8 @@ class RestStore:
                 upd["stated_at"] = s
         if ex.get("quote"):
             upd["quote_text"] = ex["quote"][:1000]
+        if ex.get("raw"):
+            upd["evidence_raw_text"] = ex["raw"]
         if ex.get("locator"):
             upd["locator"] = ex["locator"]
         if ex.get("contribution"):
@@ -949,6 +964,264 @@ def heuristic_extract(doc):
 
 
 # --------------------------------------------------------------------------
+# Concept extraction (port of ~/bench-concept-extraction/extract_concepts.py:
+# Stage A extract -> Stage B merge -> Stage C critique; ~80% recall, 0% garbage
+# on the ZUGFeRD gold set). History mode writes NOUN-titled concept items;
+# statement text never becomes an item title.
+# --------------------------------------------------------------------------
+CONCEPT_TYPES = ("standard, standard profile, organization, person, software, "
+                 "programming language, database table, database function, "
+                 "software component, business rule, VAT category, "
+                 "exemption reason code, invoice, document, file, file format, "
+                 "technical component")
+
+CONCEPT_RUBRIC = """You extract CONCEPTS from a developer's chat history for a long-term memory store.
+
+THE NAMING TEST (the only rule that matters): an entity is written down iff a FUTURE
+QUESTION could name it. "Why did veraPDF fail?", "What is the VAT rule for category K?",
+"Which file generates the CII XML?" name entities. Things that appear only INSIDE an
+answer are statement content or keywords, never entities.
+
+WRITE an entity when:
+- it is a named standard, organization, software, file-format, document, business rule
+  family, or domain concept that recurs or carries decisions
+- it is a learned rule/pitfall with a nameable subject (e.g. "ApplicableTradeTax element
+  ordering", "PDF metadata Signatur field is not a signature")
+- it is an ERP entity (company, project) ONLY IF the history contains information that is
+  NOT derivable from the ERP database itself (a specification, a requirement, a decision).
+
+DO NOT write:
+- XML element names, namespace URIs, flags, amounts, dates, IDs (they are keywords)
+- exact command lines or shell fragments (the TECHNIQUE is an entity; the invocation is not)
+- random-named working files, system paths, hostnames
+- conversation scaffolding ("Please", "Check", "Step", "That")
+- single-mention rules that only appear inside an error listing (fold them into the
+  rule-family entity)
+- the user themself.
+- raw sentences or events: a statement like "the writer was vendored into the fork"
+  is KNOWLEDGE ABOUT a named concept (here: the writer/vendoring), not a concept itself.
+  Name the concept; the sentence content lives in keywords.
+
+ERP-KNOWN ENTITY RULE (scope matters): business entities that exist in the ERP database
+(companies, projects, contacts) are NOT written as new entities - the resolver links to
+them instead. EXCEPTION: write them when the history adds information that is NOT
+derivable from the ERP (a specification, a requirement, a decision). This rule covers
+business entities ONLY: database schema (tables, columns), code components, files, and
+tools are ALWAYS memory-worthy.
+
+Statements must be ATOMIC and are reflected in the keywords, never as entity titles.
+
+FEW-SHOT CALIBRATION:
++ "ApplicableTradeTax element ordering | business rule | CalculatedAmount before TypeCode ..."
++ "VAT categories (S/Z/K/G/AE) | business rule | intra-community K needs both VAT IDs, export G ..."
++ "qpdf | software | --add-attachment, JSON v2, trailer inspection"
+- "TypeCode" -> keyword of the ordering rule, NOT an entity
+- "gs -dPDFA=3 -dBATCH ..." -> command fragment, technique lives in Ghostscript
+- "oacs-EKLnkY.pdf" -> working file instance, skip
+- "DE811249798" -> keyword of the company
+"""
+
+CONCEPT_SCHEMA = """Output STRICT JSON only:
+{"concepts":[{"entity":"...","type":"<one of: %s>","keywords":"comma,separated","cursors":[1,2],"confidence":"high|medium|low","source":"user|assistant","dedup_candidate":false}]}
+Rules: cursors = history-entry numbers where the concept occurs; keywords identify the
+concept (and carry the atomic facts about it); never output XML elements, command
+fragments, file instances, or raw sentences as entities.""" % CONCEPT_TYPES
+
+CONCEPT_MERGE_PROMPT = """You merge candidate concept lists extracted from overlapping batches of the
+same chat history. Merge spelling/variant duplicates, fold element-level duplicates
+into the rule-family entity when appropriate, keep the best keywords and union the
+cursors. Do not invent new concepts. Do not drop concepts.
+Output STRICT JSON: {"concepts":[{"entity":"...","type":"...","keywords":"...","cursors":[...],"source":"user|assistant","confidence":"high|medium|low","dedup_candidate":false}]}
+"""
+
+CONCEPT_CRITIQUE_PROMPT = """You are the quality gate for a memory-write decision. Apply the NAMING TEST
+to every candidate: keep it only if a future question could name it as a standalone
+concept. Demote (mark "demote" with reason) anything that is: an XML element/keyword,
+a command fragment, a working-file instance, a single-mention rule that belongs to a
+rule family, a business entity that exists in the ERP without non-ERP information
+(NOTE: this applies to companies/projects/contacts ONLY - database tables, schema,
+code components and tools are always memory-worthy), or the user themself. Also demote
+raw sentences, conversation events and scaffolding ("the user said ...", "the assistant
+created ..."). Additionally mark "merge_into": "<entity>" when a candidate should be
+folded into another kept entity instead of standing alone.
+Output STRICT JSON: {"verdicts":[{"entity":"...","decision":"keep|demote|merge","reason":"...","merge_into":"..."}]}
+"""
+
+# concept type -> ag_memory_items.item_type_id (live im_categories 111400+)
+CONCEPT_TYPE_MAP = {
+    "standard": 111410, "standard profile": 111410, "file format": 111410,
+    "software": 111410, "programming language": 111410,
+    "software component": 111410, "technical component": 111410,
+    "database table": 111410, "database function": 111410,
+    "organization": 111404, "person": 111402, "group": 111406,
+    "project": 111408, "invoice": 111412, "document": 111412,
+    "file": 111416, "business rule": 111418, "VAT category": 111418,
+    "exemption reason code": 111418, "topic": 111418,
+}
+
+
+def _parse_json_loose(text):
+    m = re.search(r"\{.*\}", text or "", re.S)
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(0))
+    except json.JSONDecodeError:
+        try:
+            return json.loads(m.group(0).replace("\n", " "))
+        except json.JSONDecodeError:
+            return None
+
+
+# Raw source spans of history lines, filled by ingest_history:
+# cursor -> (content, timestamp). Evidence contribution_md quotes these.
+HISTORY_SPAN = {}
+
+
+def concepts_stage_a(docs, cfg, batch_size=12):
+    """Map: batches of history entries -> candidate concepts."""
+    cands = []
+    batches = [docs[i:i + batch_size] for i in range(0, len(docs), batch_size)]
+    for bi, batch in enumerate(batches, 1):
+        parts = []
+        for d in batch:
+            cur = str(d["source_id"]).replace("history-", "")
+            parts.append(f"[cursor {cur}] {d['clean_body'][:4000]}")
+        prompt = (CONCEPT_RUBRIC + "\n\n" + CONCEPT_SCHEMA +
+                  "\n\nHISTORY BATCH:\n" + "\n\n".join(parts))
+        try:
+            data = _parse_json_loose(llm(prompt, cfg)) or {"concepts": []}
+        except Exception as e:
+            log(f"  ! Stage A batch {bi} failed: {e}")
+            continue
+        cons = [c for c in data.get("concepts", [])
+                if isinstance(c, dict) and c.get("entity")]
+        log(f"  Stage A batch {bi}/{len(batches)}: {len(cons)} candidates")
+        cands.extend(cons)
+    return cands
+
+
+def concepts_stage_b(cands, cfg, chunk_size=40, max_rounds=3):
+    """Reduce: merge variants across batches. One merge call per CHUNK of
+    ~chunk_size candidates (253 in one call exceeded the model's ability to
+    rewrite the list and fell back to keep-all). Chunks are re-merged over
+    up to max_rounds passes so cross-chunk duplicates get caught too."""
+    if len(cands) < 2:
+        return cands
+    keys = ("entity", "type", "keywords", "cursors", "source",
+            "confidence", "dedup_candidate")
+    cur = list(cands)
+    for rnd in range(1, max_rounds + 1):
+        out = []
+        chunks = [cur[i:i + chunk_size] for i in range(0, len(cur), chunk_size)]
+        for chunk in chunks:
+            lines = [json.dumps({k: c.get(k) for k in keys}, ensure_ascii=False)
+                     for c in chunk]
+            try:
+                data = _parse_json_loose(llm(CONCEPT_MERGE_PROMPT +
+                                             "\nCANDIDATES:\n" +
+                                             "\n".join(lines), cfg)) or {}
+                merged = [c for c in data.get("concepts", chunk)
+                          if isinstance(c, dict) and c.get("entity")]
+            except Exception as e:
+                log(f"  ! Stage B chunk failed ({e}); keeping chunk")
+                merged = chunk
+            out.extend(merged)
+        reduced = len(out) < len(cur)
+        log(f"  Stage B round {rnd}: {len(cur)} -> {len(out)}")
+        cur = out
+        if not reduced:
+            break  # stable: no further reduction, stop before wasting calls
+    log(f"  Stage B: {len(cands)} -> {len(cur)}")
+    return cur
+
+
+def concepts_stage_c(merged, cfg, chunk_size=40):
+    """Critique: naming-test quality gate, in chunks of ~chunk_size."""
+    if not merged:
+        return []
+    verdicts = {}
+    chunks = [merged[i:i + chunk_size]
+              for i in range(0, len(merged), chunk_size)]
+    for chunk in chunks:
+        lines = [json.dumps({k: c.get(k) for k in ("entity", "type", "keywords")},
+                            ensure_ascii=False) for c in chunk]
+        try:
+            data = _parse_json_loose(llm(CONCEPT_CRITIQUE_PROMPT +
+                                         "\n\nCANDIDATES:\n" +
+                                         "\n".join(lines), cfg)) or {"verdicts": []}
+        except Exception as e:
+            log(f"  ! Stage C chunk failed ({e}); keeping chunk")
+            continue
+        for v in data.get("verdicts", []):
+            if isinstance(v, dict) and v.get("entity"):
+                verdicts[v["entity"]] = v
+    for m in merged:
+        v = verdicts.get(m["entity"], {})
+        m["decision"] = v.get("decision", "keep")
+        m["decision_reason"] = v.get("reason", "")
+    kept = sum(1 for m in merged if m.get("decision") == "keep")
+    log(f"  Stage C: kept {kept}, demoted/merged {len(merged) - kept}")
+    return merged
+
+
+def concepts_write(final, mem, cfg):
+    """Write kept concepts as noun-titled items; an existing title gets an
+    evidence row + keyword append instead of a duplicate item."""
+    for c in final:
+        if c.get("decision") != "keep":
+            if c.get("merge_into"):
+                mem["review_queue"].append(
+                    {"kind": "merge", "why": f"into {c['merge_into']}",
+                     "text": str(c["entity"])[:200]})
+            continue
+        title = re.sub(r"\s+", " ", str(c["entity"])).strip()
+        if not title:
+            continue
+        etype = (c.get("type") or "topic").strip()
+        tid = CONCEPT_TYPE_MAP.get(etype, 111418)
+        cs = ",".join(str(x) for x in (c.get("cursors") or []))
+        cursors = [int(x) for x in re.findall(r"\d+", cs)]
+        kw = (c.get("keywords") or "").strip()
+        src = (c.get("source") or "assistant").strip()
+        locator = f"history:{cs}" if cs else "history:"
+        spans = [HISTORY_SPAN[cur] for cur in cursors if cur in HISTORY_SPAN]
+        src_text = "\n\n".join(s[0] for s in spans if s[0])
+        stated_at = next((s[1] for s in spans if s[1]), None)
+        existing = None
+        try:
+            for iid, t in STORE.candidate_items(title, {}):
+                if _norm(t) == _norm(title):
+                    existing = int(iid)
+                    break
+        except Exception as e:
+            log(f"  ! candidate lookup failed for '{title[:60]}': {e}")
+        add = f"{etype}: {kw} (cursors [{cs}])" if kw else f"{etype} (cursors [{cs}])"
+        if existing is not None:
+            old = STORE.item_md(existing) or ""
+            if add not in old:
+                STORE.update_item(existing, item_md=(old.rstrip() + " | " + add))
+                log(f"  ~ updated #{existing} {title[:60]}")
+            write_evidence(existing, cfg, locator=locator,
+                           raw=src_text or None,
+                           contribution=f"Establishes '{title}' from this "
+                                        f"history line (concept-extraction)",
+                           stated_at=stated_at)
+            mem["stats"]["concept_updates"] = \
+                mem["stats"].get("concept_updates", 0) + 1
+            continue
+        md = f"{etype}. Keywords: {kw}. (history cursors [{cs}]; source: {src})"
+        iid = STORE.create_item(mem["memory_id"], title, tid,
+                                ITEM_STATUS_ACTIVE, md)
+        write_evidence(iid, cfg, locator=locator,
+                       raw=src_text or None,
+                       contribution=f"Establishes '{title}' from this "
+                                    f"history line (concept-extraction)",
+                       stated_at=stated_at)
+        mem["items_created"] += 1
+
+
+# --------------------------------------------------------------------------
 # Stage 3  RESOLVE  (entity resolution vs memory + live ]po[)
 # --------------------------------------------------------------------------
 def resolve(label, etype, ids, mem, cfg):
@@ -1218,14 +1491,14 @@ def write_rel(rel_type_id, one, two, reasoning, mem):
 
 def write_evidence(target, cfg, field=EV_FIELD_CONTENT, evidence_object_id=None,
                    evidence_url=None, statement_type=None, reliability=None,
-                   value_num=None, stated_at=None, quote=None, locator=None,
-                   contribution=None, retrieved_at=None):
+                   value_num=None, stated_at=None, quote=None, raw=None,
+                   locator=None, contribution=None, retrieved_at=None):
     STORE.create_evidence(
         target, field, evidence_object_id=evidence_object_id,
         evidence_url=evidence_url,
         extras={"statement_type": statement_type, "reliability": reliability,
                 "value_num": value_num, "stated_at": stated_at,
-                "quote": quote, "locator": locator,
+                "quote": quote, "raw": raw, "locator": locator,
                 "contribution": contribution, "retrieved_at": retrieved_at})
 
 
@@ -1253,9 +1526,13 @@ def operate(mem, cfg):
 # --------------------------------------------------------------------------
 # history.jsonl source (benchmark compatibility)
 # --------------------------------------------------------------------------
-def ingest_history(path, state=None, incremental=False):
+def ingest_history(path, state=None, incremental=False, force_from=0,
+                   force_to=0):
     """Ingest history.jsonl. With incremental=True and a state dict, skip
-    lines already recorded in state["ingested"] (keyed by source_id)."""
+    lines already recorded in state["ingested"] (keyed by source_id).
+    force_from/force_to=N re-admit numeric cursors in [N, force_to]
+    (force_to=0 = unbounded) even when already in state (used to reprocess
+    a range with an updated pipeline)."""
     docs = []
     with open(path, encoding="utf-8") as f:
         for line in f:
@@ -1263,9 +1540,20 @@ def ingest_history(path, state=None, incremental=False):
             if not line:
                 continue
             o = json.loads(line)
-            sid = f"history-{o.get('cursor') or 't' + str(hash(o.get('timestamp', '')))}"
+            # Deterministic sid: Python's hash() is salted per process, so
+            # cursor-less lines got a NEW sid every run and were re-ingested
+            # forever. Use a stable content+timestamp digest instead.
+            sid = "history-" + (str(o.get("cursor")) if o.get("cursor") is not None
+                                else "t" + hashlib.sha1(
+                                    (str(o.get("timestamp")) + "|"
+                                     + str(o.get("content"))[:200]).encode()
+                                     ).hexdigest()[:12])
+            cur = o.get("cursor")
             if incremental and state is not None and sid in state["ingested"]:
-                continue
+                admit = (force_from and isinstance(cur, int) and cur >= force_from
+                         and (not force_to or cur <= force_to))
+                if not admit:
+                    continue
             if state is not None:
                 state["ingested"][sid] = {"source_id": sid}
             docs.append({"kind": "history", "source_id": sid,
@@ -1273,6 +1561,13 @@ def ingest_history(path, state=None, incremental=False):
                          "to": [], "subject": o.get("timestamp", ""),
                          "date": o.get("timestamp", ""), "in_reply_to": "",
                          "body": o["content"]})
+            # Raw source span index: cursor -> (content, timestamp). Used by
+            # concepts_write to store the actual source text (plus stated_at)
+            # in the Content evidence row, so items are reconstructable
+            # a posteriori (e.g. when contradicting information appears).
+            if cur is not None:
+                HISTORY_SPAN[int(cur)] = (o.get("content") or "",
+                                          o.get("timestamp") or "")
     docs.sort(key=lambda d: d["date"])
     return docs
 
@@ -1345,6 +1640,13 @@ def main(argv=None):
     ap.add_argument("--ner", action="store_true",
                     help="run Stage 2a NER (entity linking + new concepts) "
                          "before EXTRACT / bench write")
+    ap.add_argument("--legacy", action="store_true",
+                    help="history mode: old statement-extraction path instead "
+                         "of the concept pipeline (default: concepts)")
+    ap.add_argument("--cursors-from", type=int, default=0,
+                    help="force re-ingest of numeric history cursors >= N")
+    ap.add_argument("--cursors-to", type=int, default=0,
+                    help="with --cursors-from: upper bound (inclusive)")
     ap.add_argument("--dry-run", action="store_true", help="stages 0-6 only, no writes")
     ap.add_argument("--max-statements", type=int, default=0, help="admission budget per run")
     ap.add_argument("--max-chars", type=int, default=6000, help="email chars sent to the LLM")
@@ -1395,7 +1697,9 @@ def main(argv=None):
     hstate_file = Path(cfg.workspace) / ".agenoia-state.json"
     log("Stage 0 INGEST (history)")
     hstate = json.loads(hstate_file.read_text()) if hstate_file.exists() else {"ingested": {}}
-    docs = ingest_history(cfg.path or "ws/memory/history.jsonl", hstate, cfg.incremental)
+    docs = ingest_history(cfg.path or "ws/memory/history.jsonl", hstate,
+                          cfg.incremental, force_from=cfg.cursors_from,
+                          force_to=cfg.cursors_to)
     if docs and not cfg.dry_run:
         hstate_file.write_text(json.dumps(hstate))
     log(f"  {len(docs)} new documents")
@@ -1406,7 +1710,9 @@ def main(argv=None):
         d["clean_body"] = d["body"]
         d["thread_key"] = "history"
 
-    if cfg.dry_run:
+    concept_mode = (cfg.source == "history" and not cfg.legacy)
+
+    if cfg.dry_run and not concept_mode:
         for d in docs:
             log(f"  {d['source_id']} :: {d['subject'][:60]}")
         return
@@ -1425,7 +1731,7 @@ def main(argv=None):
     mem["cfg"] = cfg
     log(f"  memory {name} id={mem_id} ({'new' if created else 'existing'})")
 
-    known = load_known_entities(mem) if cfg.ner else None
+    known = load_known_entities(mem) if (cfg.ner and not concept_mode) else None
     if known is not None:
         log(f"Stage 2a NER: {len(known)} known entities loaded")
         for i, doc in enumerate(docs):
@@ -1439,6 +1745,19 @@ def main(argv=None):
         log("Stage 7 WRITE (bench)")
         bench_write(docs, mem, cfg)
         promote_candidates(mem, cfg)
+        operate(mem, cfg)
+        return
+
+    if concept_mode:
+        log("Stage 2 CONCEPTS (bench-concept-extraction: A extract, B merge, C critique)")
+        final = concepts_stage_c(concepts_stage_b(concepts_stage_a(docs, cfg), cfg), cfg)
+        if cfg.dry_run:
+            for c in final:
+                mark = (c.get("decision") or "keep")[:6]
+                log(f"  [{mark:6s}] {c['entity']} ({c.get('type') or 'topic'}) "
+                    f":: {(c.get('keywords') or '')[:70]}")
+            return
+        concepts_write(final, mem, cfg)
         operate(mem, cfg)
         return
 

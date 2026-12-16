@@ -111,6 +111,7 @@ class AgenoiaWriteTool(Tool):
             "--api-base", _OPENROUTER_BASE,
             "--api-key", _resolve_api_key(),
             "--model", self.model,
+            "--ner",
         ]
         if self.max_statements:
             cmd += ["--max-statements", str(self.max_statements)]
